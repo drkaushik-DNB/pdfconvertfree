@@ -17,8 +17,175 @@ const LIBS = {
   heic: 'https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js',
   tess: 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'
 };
+const FF_CDN = 'https://cdn.jsdelivr.net/npm/@ffmpeg/';
 const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 const loaded = {};
+const VIDEO_ACCEPT = 'video/*,.mp4,.mov,.m4v,.3gp,.mkv,.webm,.avi';
+let ffPromise = null;
+async function blobUrl(url, type) {
+  let r; try { r = await fetch(url); } catch (e) { r = null; }
+  if (!r || !r.ok) throw new Error('Could not download the video engine. Check your internet connection and try again.');
+  return URL.createObjectURL(new Blob([await r.arrayBuffer()], { type }));
+}
+function getFF() {
+  if (!ffPromise) ffPromise = (async () => {
+    const ver = '0.12.10';
+    const [cls, core, wasm] = await Promise.all([
+      blobUrl(FF_CDN + 'ffmpeg@' + ver + '/dist/umd/814.ffmpeg.js', 'text/javascript'),
+      blobUrl(FF_CDN + 'core@' + ver + '/dist/umd/ffmpeg-core.js', 'text/javascript'),
+      blobUrl(FF_CDN + 'core@' + ver + '/dist/umd/ffmpeg-core.wasm', 'application/wasm')
+    ]);
+    await new Promise((res, rej) => { if (window.FFmpegWASM) return res(); const s = document.createElement('script'); s.src = FF_CDN + 'ffmpeg@' + ver + '/dist/umd/ffmpeg.js'; s.onload = res; s.onerror = () => rej(new Error('Could not load the video engine.')); document.head.appendChild(s); });
+    const ff = new window.FFmpegWASM.FFmpeg();
+    await ff.load({ classWorkerURL: cls, coreURL: core, wasmURL: wasm });
+    return ff;
+  })().catch(e => { ffPromise = null; throw e; });
+  return ffPromise;
+}
+/* ---------- Video compressor (ffmpeg.wasm, runs in the browser) ---------- */
+const VC = { file: null, dur: 0, w: 0, h: 0, size: 0, tab: 'presets', preset: 'medium', mode: 'crf', crf: 26, target: 0,
+  codec: 'h264', speed: 'veryfast', res: '1080', fps: '30', aoff: false, abr: 'copy', vol: 100 };
+const VC_PRESETS = { high: { crf: 23, res: 'orig', fps: 'orig' }, medium: { crf: 26, res: '1080', fps: '30' }, low: { crf: 28, res: '720', fps: '30' } };
+function vcShort() { return Math.min(VC.w, VC.h) || 0; }
+function vcOut() {
+  const sh = vcShort(), lg = Math.max(VC.w, VC.h);
+  let S = sh;
+  if (VC.res === '3q') S = Math.round(sh * 0.75 / 2) * 2;
+  else if (VC.res !== 'orig') S = Math.min(sh, +VC.res);
+  const k = sh ? S / sh : 1;
+  const w = Math.round(VC.w * k / 2) * 2, h = Math.round(VC.h * k / 2) * 2;
+  const fps = VC.fps === 'orig' ? 30 : +VC.fps;
+  const abps = VC.aoff ? 0 : (VC.abr === 'copy' ? 128000 : +VC.abr * 1000);
+  let vbps;
+  if (VC.mode === 'target' && VC.dur) vbps = Math.max(60000, VC.target * 8388608 * 0.96 / VC.dur - abps);
+  else { vbps = w * h * Math.min(fps, 30) * 0.12 * Math.pow(2, -(VC.crf - 23) / 6) * (VC.codec === 'h265' ? 0.6 : 1); }
+  let est = VC.dur ? (vbps + abps) * VC.dur / 8 : 0;
+  if (VC.mode !== 'target' && VC.size && est > VC.size) est = VC.size * 0.95;
+  return { S, w, h, fps, vbps: Math.round(vbps), abps, est, lg };
+}
+function vcLoad() {
+  const ex = $('#extra'); if (!ex) return;
+  const f = state.files[0] && state.files[0].file;
+  if (!f) { VC.file = null; ex.innerHTML = ''; return; }
+  if (VC.file === f) { vcRender(); return; }
+  VC.file = f; VC.size = f.size; VC.dur = 0; VC.w = 0; VC.h = 0;
+  const v = document.createElement('video'); v.preload = 'metadata'; v.muted = true;
+  const url = URL.createObjectURL(f);
+  const done = () => { URL.revokeObjectURL(url); vcApplyPreset(VC.preset, true); vcRender(); };
+  v.onloadedmetadata = () => { VC.dur = isFinite(v.duration) ? v.duration : 0; VC.w = v.videoWidth; VC.h = v.videoHeight; done(); };
+  v.onerror = done; v.src = url;
+  ex.innerHTML = '<div class="vc-card"><span>' + esc(T('Reading video…')) + '</span></div>';
+}
+function vcApplyPreset(p, quiet) {
+  const P = VC_PRESETS[p]; VC.preset = p; VC.mode = 'crf'; VC.crf = P.crf; VC.res = P.res; VC.fps = P.fps;
+  if (VC.res !== 'orig' && vcShort() && +VC.res >= vcShort()) VC.res = 'orig';
+  if (!quiet) vcRender();
+}
+function vcChip(group, val, label, on, dis) {
+  return '<button type="button" class="vc-chip' + (on ? ' on' : '') + '" data-g="' + group + '" data-v="' + val + '"' + (dis ? ' disabled' : '') + '>' + label + '</button>';
+}
+function vcRender() {
+  const ex = $('#extra'); if (!ex || !VC.file) return;
+  const o = vcOut(), sh = vcShort();
+  const pct = VC.size && o.est ? Math.round((1 - o.est / VC.size) * 100) : 0;
+  const big = VC.size > 1024 * 1048576;
+  let h = '<div class="vc-card"><div><small>' + esc(T('Original')) + '</small><b>' + fmtSize(VC.size) + '</b><span>' + (VC.w ? VC.w + '×' + VC.h : '') + (VC.dur ? ' · ' + fmtDur(VC.dur) : '') + '</span></div>' +
+    '<i></i><div class="r"><small>' + esc(T('Estimated')) + '</small><b>' + (VC.dur ? '≈ ' + fmtSize(o.est) : '–') + '</b><span>' + (o.w ? o.w + '×' + o.h : '') + (VC.fps !== 'orig' ? ' · ≤' + VC.fps + 'fps' : '') + '</span>' + (pct > 0 ? '<em>−' + pct + '%</em>' : '') + '</div></div>';
+  if (big) h += '<div class="vc-warn">' + esc(T('Large video: on a phone this can be very slow or run out of memory. A computer works better for files over 1 GB.')) + '</div>';
+  h += '<div class="vc-tabs">' + [['presets', 'Presets'], ['video', 'Video'], ['audio', 'Audio']].map(([k, l]) => '<button type="button" data-tab="' + k + '" class="' + (VC.tab === k ? 'on' : '') + '">' + esc(T(l)) + '</button>').join('') + '</div><div class="vc-body">';
+  if (VC.tab === 'presets') {
+    h += '<h3>' + esc(T('Change video quality')) + '</h3>' + [['high', 'High', 'Original resolution · best quality'], ['medium', 'Medium', '1080p · 30fps'], ['low', 'Low', '720p · 30fps · smallest']].map(([k, l, d]) =>
+      '<button type="button" class="vc-pre' + (VC.mode === 'crf' && VC.preset === k ? ' on' : '') + '" data-pre="' + k + '"' + (k === 'medium' && sh && sh <= 1080 && false ? ' disabled' : '') + '><b>' + esc(T(l)) + '</b><span>' + esc(T(d)) + '</span></button>').join('');
+    h += '<h3>' + esc(T('Target size presets')) + '</h3><div class="vc-sizes">' + [[10, 'WhatsApp status'], [16, 'WhatsApp'], [25, 'Email'], [50, 'Forms · Drive']].map(([mb, l]) =>
+      '<button type="button" class="vc-size' + (VC.mode === 'target' && VC.target === mb ? ' on' : '') + '" data-mb="' + mb + '"' + (!VC.dur || mb * 1048576 >= VC.size ? ' disabled' : '') + '><b>' + mb + ' MB</b><span>' + esc(T(l)) + '</span></button>').join('') + '</div>';
+  } else if (VC.tab === 'video') {
+    const maxMB = Math.max(1, Math.round(VC.size / 1048576)), minMB = Math.max(1, Math.round(maxMB * 0.05));
+    const cur = VC.mode === 'target' ? VC.target : Math.min(maxMB, Math.max(minMB, Math.round(o.est / 1048576)));
+    h += '<h3>' + esc(T('Target size')) + '<span class="vc-val" id="vctv">' + cur + ' MB</span></h3>' +
+      '<input type="range" id="vctarget" min="' + minMB + '" max="' + maxMB + '" value="' + cur + '"' + (VC.dur ? '' : ' disabled') + '><div class="vc-scale"><span>' + esc(T('Less space')) + '</span><span>' + esc(T('Balanced')) + '</span><span>' + esc(T('Higher quality')) + '</span></div>' +
+      '<h3>' + esc(T('Encoding')) + '</h3><div class="vc-chips">' + vcChip('codec', 'h264', 'H.264 (' + T('works everywhere') + ')', VC.codec === 'h264') + vcChip('codec', 'h265', 'H.265 (' + T('smaller, slower') + ')', VC.codec === 'h265') + '</div>' +
+      '<h3>' + esc(T('Resolution')) + '</h3><div class="vc-chips">' + vcChip('res', 'orig', T('Original') + (sh ? ' · ' + sh + 'p' : ''), VC.res === 'orig') + vcChip('res', '1080', '1080p', VC.res === '1080', sh && sh <= 1080) + vcChip('res', '3q', '¾', VC.res === '3q') + vcChip('res', '720', '720p', VC.res === '720', sh && sh <= 720) + vcChip('res', '540', '540p', VC.res === '540', sh && sh <= 540) + vcChip('res', '480', '480p', VC.res === '480', sh && sh <= 480) + '</div>' +
+      '<h3>' + esc(T('Frame rate')) + '</h3><div class="vc-chips">' + vcChip('fps', 'orig', T('Original'), VC.fps === 'orig') + vcChip('fps', '60', '60fps', VC.fps === '60') + vcChip('fps', '30', '30fps', VC.fps === '30') + vcChip('fps', '24', '24fps', VC.fps === '24') + '</div>' +
+      '<h3>' + esc(T('Speed')) + '</h3><div class="vc-chips">' + vcChip('speed', 'ultrafast', T('Fastest'), VC.speed === 'ultrafast') + vcChip('speed', 'veryfast', T('Fast'), VC.speed === 'veryfast') + vcChip('speed', 'medium', T('Smaller file'), VC.speed === 'medium') + '</div>';
+  } else {
+    h += '<div class="vc-row"><b>' + esc(T('Remove audio')) + '</b><button type="button" class="switch" id="vcaoff" role="switch" aria-checked="' + VC.aoff + '"><span></span></button></div>' +
+      '<div' + (VC.aoff ? ' class="vc-dim"' : '') + '><h3>' + esc(T('Audio bitrate')) + '</h3><div class="vc-chips">' + vcChip('abr', 'copy', T('Original'), VC.abr === 'copy', VC.aoff) + vcChip('abr', '128', '128k', VC.abr === '128', VC.aoff) + vcChip('abr', '96', '96k', VC.abr === '96', VC.aoff) + vcChip('abr', '64', '64k', VC.abr === '64', VC.aoff) + '</div>' +
+      '<h3>' + esc(T('Volume')) + '<span class="vc-val" id="vcvv">' + VC.vol + '%</span></h3><input type="range" id="vcvol" min="0" max="200" step="10" value="' + VC.vol + '"' + (VC.aoff ? ' disabled' : '') + '><div class="vc-scale"><span>0%</span><span>100%</span><span>200%</span></div></div>';
+  }
+  ex.innerHTML = h + '</div>';
+  ex.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { VC.tab = b.dataset.tab; vcRender(); });
+  ex.querySelectorAll('[data-pre]').forEach(b => b.onclick = () => vcApplyPreset(b.dataset.pre));
+  ex.querySelectorAll('[data-mb]').forEach(b => b.onclick = () => { VC.mode = 'target'; VC.target = +b.dataset.mb; vcRender(); });
+  ex.querySelectorAll('.vc-chip').forEach(b => b.onclick = () => { VC[b.dataset.g] = b.dataset.v; vcRender(); });
+  const tg = $('#vctarget'); if (tg) { tg.oninput = () => { VC.mode = 'target'; VC.target = +tg.value; $('#vctv').textContent = tg.value + ' MB'; vcCardOnly(); }; tg.onchange = vcRender; }
+  const vo = $('#vcvol'); if (vo) { vo.oninput = () => { VC.vol = +vo.value; $('#vcvv').textContent = vo.value + '%'; }; }
+  const ao = $('#vcaoff'); if (ao) ao.onclick = () => { VC.aoff = !VC.aoff; vcRender(); };
+}
+function vcCardOnly() {
+  const o = vcOut(), c = document.querySelector('.vc-card .r b'), e = document.querySelector('.vc-card .r em');
+  if (c) c.textContent = '≈ ' + fmtSize(o.est);
+  if (e) e.textContent = '−' + Math.max(0, Math.round((1 - o.est / VC.size) * 100)) + '%';
+}
+function fmtDur(s) { s = Math.round(s); const m = Math.floor(s / 60), h = Math.floor(m / 60); return (h ? h + ':' + String(m % 60).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0'); }
+
+async function runVideoCompress(files, o, st) {
+  const file = files[0];
+  if (!file) throw new Error('Choose a video first.');
+  if (VC.file !== file) { VC.file = null; vcLoad(); }
+  st(T('Loading video engine (first time only, about 30 MB)…'), 0);
+  const ff = await getFF();
+  const out = vcOut();
+  let inPath = '/in/' + file.name, mounted = false;
+  try { try { await ff.deleteDir('/in'); } catch (e) {} await ff.createDir('/in'); await ff.mount('WORKERFS', { files: [file] }, '/in'); mounted = true; }
+  catch (e) { st(T('Reading video…'), 0.02); inPath = 'input' + (((file.name.match(/\.[a-z0-9]+$/i) || ['.mp4'])[0]).toLowerCase()); await ff.writeFile(inPath, new Uint8Array(await file.arrayBuffer())); }
+  const vf = [];
+  if (out.S && out.S < vcShort()) vf.push(VC.w >= VC.h ? 'scale=-2:' + out.S : 'scale=' + out.S + ':-2');
+  const args = (codec, audio) => {
+    const a = ['-i', inPath, '-map', '0:v:0', '-map', '0:a:0?'];
+    if (vf.length) a.push('-vf', vf.join(','));
+    if (VC.fps !== 'orig') a.push('-fpsmax', VC.fps);
+    if (codec === 'h265') a.push('-c:v', 'libx265', '-tag:v', 'hvc1', '-preset', VC.speed === 'medium' ? 'fast' : VC.speed);
+    else a.push('-c:v', 'libx264', '-preset', VC.speed, '-profile:v', 'high');
+    a.push('-pix_fmt', 'yuv420p');
+    if (VC.mode === 'target') a.push('-b:v', String(out.vbps), '-maxrate', String(Math.round(out.vbps * 1.5)), '-bufsize', String(out.vbps * 2));
+    else a.push('-crf', String(codec === 'h265' ? VC.crf + 2 : VC.crf));
+    if (VC.aoff) a.push('-an');
+    else if (audio === 'copy') a.push('-c:a', 'copy');
+    else { a.push('-c:a', 'aac', '-b:a', (audio === 'copy' ? 128 : audio) + 'k'); if (VC.vol !== 100) a.push('-af', 'volume=' + (VC.vol / 100).toFixed(2)); }
+    a.push('-movflags', '+faststart', '-y', 'output.mp4');
+    return a;
+  };
+  const t0 = Date.now();
+  const prog = ({ progress }) => {
+    if (state.cancel) { try { ff.terminate(); } catch (e) {} ffPromise = null; return; }
+    const p = Math.min(1, Math.max(0, progress || 0)); const el = (Date.now() - t0) / 1000;
+    const eta = p > 0.02 ? Math.round(el / p - el) : 0;
+    st(T('Compressing video…') + ' ' + Math.round(p * 100) + '%' + (eta ? ' · ' + T('about') + ' ' + fmtDur(eta) + ' ' + T('left') : ''), p);
+  };
+  ff.on('progress', prog);
+  const mp4ish = /\.(mp4|m4v|mov|3gp)$/i.test(file.name);
+  const audio1 = VC.aoff ? 'none' : (VC.abr === 'copy' && VC.vol === 100 && mp4ish ? 'copy' : (VC.abr === 'copy' ? '128' : VC.abr));
+  let code;
+  try {
+    code = await ff.exec(args(VC.codec, audio1));
+    if (code !== 0 && audio1 === 'copy') code = await ff.exec(args(VC.codec, '128'));
+    if (code !== 0 && VC.codec === 'h265') code = await ff.exec(args('h264', audio1 === 'copy' ? '128' : audio1));
+  } catch (e) {
+    if (state.cancel) throw new CancelError();
+    throw new Error('The video engine stopped (the phone may be out of memory). Try a smaller video, a lower resolution or a computer.');
+  } finally { try { ff.off('progress', prog); } catch (e) {} }
+  if (state.cancel) throw new CancelError();
+  if (code !== 0) throw new Error('Could not compress this video. Try a lower resolution or the H.264 option.');
+  const data = await ff.readFile('output.mp4');
+  const blob = new Blob([data.buffer], { type: 'video/mp4' });
+  try { await ff.deleteFile('output.mp4'); if (mounted) { await ff.unmount('/in'); await ff.deleteDir('/in'); } else await ff.deleteFile(inPath); } catch (e) {}
+  const saved = file.size ? Math.round((1 - blob.size / file.size) * 100) : 0;
+  const res = [{ name: base_(file.name) + '-compressed.mp4', blob, info: fmtSize(file.size) + ' → ' + fmtSize(blob.size) + (saved > 0 ? ' (−' + saved + '%)' : '') }];
+  res.msg = T('Done!') + ' ' + fmtSize(file.size) + ' → ' + fmtSize(blob.size) + ' · ' + fmtDur((Date.now() - t0) / 1000);
+  return res;
+}
+function base_(n) { return n.replace(/\.[^.]+$/, ''); }
+
 function load(k) {
   if (!loaded[k]) {
     loaded[k] = new Promise((res, rej) => {
@@ -53,7 +220,7 @@ async function saveBlob(name, blob) {
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const base = n => n.replace(/\.[^.]+$/, '') || 'file';
-const fmtSize = b => b < 1024 ? b + ' B' : b < 1048576 ? (b / 1024).toFixed(b < 10240 ? 1 : 0) + ' KB' : (b / 1048576).toFixed(1) + ' MB';
+const fmtSize = b => b < 1024 ? b + ' B' : b < 1048576 ? (b / 1024).toFixed(b < 10240 ? 1 : 0) + ' KB' : b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB' : (b / 1073741824).toFixed(2) + ' GB';
 let toastT;
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2800); }
 const tick = () => new Promise(r => setTimeout(r, 0));
@@ -2174,7 +2341,8 @@ const DOCX_ACCEPT = '.docx,application/vnd.openxmlformats-officedocument.wordpro
 const SECTIONS = [
   { id: 'img', title: 'Image tools', color: 'var(--img)' },
   { id: 'conv', title: 'Convert between formats', color: 'var(--conv)' },
-  { id: 'pdf', title: 'PDF tools', color: 'var(--pdf)' }
+  { id: 'pdf', title: 'PDF tools', color: 'var(--pdf)' },
+  { id: 'vid', title: 'Video tools', color: 'var(--vid)' }
 ];
 const fmtImgOpt = { k: 'fmt', label: 'Image format', type: 'select', options: [['jpg', 'JPG'], ['png', 'PNG']] };
 const OCR_LANG = { k: 'lang', label: 'Text language', type: 'select', options: [['eng', 'English'], ['eng+hin', 'English + Hindi'], ['eng+guj', 'English + Gujarati'], ['hin', 'Hindi'], ['guj', 'Gujarati']] };
@@ -2223,6 +2391,8 @@ const TOOLS = [
   { id: 'compress-pdf', libs: ['pdflib', 'pdfjs'], cat: 'pdf', badge: 'COMPRESS', title: 'Compress PDF', desc: 'Make PDFs smaller – choose a level or a target KB.', seo: 'Compress PDF to 100 KB, 200 KB, 500 KB', accept: PDF_ACCEPT, hint: 'PDF files', multi: true, btn: 'Compress PDF',
     opts: [{ k: 'method', label: 'Method', type: 'select', options: [['smart', 'Smart – keep text sharp (recommended)'], ['image', 'Maximum – turn pages into images']] }, { k: 'level', label: 'Compression', type: 'select', options: [['medium', 'Medium (recommended)'], ['low', 'Low (best quality)'], ['strong', 'Strong'], ['extreme', 'Extreme (smallest)']] }, { k: 'target', label: 'Or target size (KB)', type: 'num', ph: 'e.g. 200', hint: 'If filled, the level above is ignored' }], run: runCompress,
     note: 'Smart mode shrinks only the pictures inside the PDF, so text stays sharp and selectable. If a target KB cannot be reached that way, pages are turned into images (text can then no longer be selected). Keep your original file.' },
+  { id: 'compress-video', libs: [], onFiles: vcLoad, cat: 'vid', badge: 'VIDEO', title: 'Compress video', desc: 'Make videos smaller – presets, target size, resolution, frame rate and audio.', seo: 'Compress video online free – MP4, no upload', accept: VIDEO_ACCEPT, hint: 'Video – MP4, MOV, 3GP, MKV, WEBM', multi: false, btn: 'Start compression', run: runVideoCompress,
+    note: 'Runs fully on your device – the video is never uploaded. The first time, the video engine (about 30 MB) is downloaded. Compression in a browser is slower than a phone app; long or very large videos can take a long time or fail on a phone.' },
   { id: 'merge-pdf', libs: ['pdflib'], cat: 'pdf', badge: 'MERGE', title: 'Merge PDFs', desc: 'Join several PDFs into one, in your order.', seo: 'Merge PDF Files', accept: PDF_ACCEPT, hint: 'Add 2 or more PDFs – use ↑ ↓ to reorder', multi: true, btn: 'Merge PDFs', run: runMerge },
   { id: 'split-pdf', libs: ['pdflib', 'jszip'], cat: 'pdf', badge: 'SPLIT', title: 'Split / extract pages', desc: 'Take out pages or split into separate files.', seo: 'Split PDF – Extract Pages', accept: PDF_ACCEPT, hint: 'PDF file', multi: false, btn: 'Split PDF',
     opts: [{ k: 'mode', label: 'Mode', type: 'select', options: [['extract', 'Extract pages into one PDF'], ['groups', 'Each range as a separate PDF'], ['each', 'Every page as a separate PDF']] }, { k: 'range', label: 'Pages', type: 'text', ph: 'e.g. 1-3, 5, 8-10', hint: 'Not needed for "every page"' }], run: runSplit },
@@ -2550,7 +2720,7 @@ const TOOL_ICON = {
   'image-convert': ['image', '#0891b2'], 'image-resize': ['resize', '#4f46e5'], 'scan-to-pdf': ['scan', '#0891b2'], 'image-scanner': ['camera', '#0e7490'],
   'image-to-pdf': ['doc', '#7c3aed'], 'pdf-to-image': ['image', '#7c3aed'], 'word-to-pdf': ['doc', '#2563eb'], 'pdf-to-word': ['word', '#2563eb'],
   'ocr': ['ocr', '#7c3aed'], 'excel-to-pdf': ['sheet', '#15803d'], 'word-to-image': ['image', '#2563eb'], 'image-to-word': ['word', '#7c3aed'],
-  'pdf-to-text': ['text', '#475569'], 'sign-pdf': ['sign', '#dc2626'], 'edit-pdf': ['edit', '#7c3aed'], 'compress-pdf': ['compress', '#dc2626'],
+  'compress-video': ['compress', '#be185d'], 'pdf-to-text': ['text', '#475569'], 'sign-pdf': ['sign', '#dc2626'], 'edit-pdf': ['edit', '#7c3aed'], 'compress-pdf': ['compress', '#dc2626'],
   'merge-pdf': ['merge', '#dc2626'], 'split-pdf': ['split', '#dc2626'], 'organize-pdf': ['pages', '#dc2626'], 'page-numbers': ['num', '#dc2626']
 };
 const POPULAR = ['scan-to-pdf', 'image-scanner', 'edit-pdf', 'image-resize'];
