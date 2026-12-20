@@ -433,6 +433,16 @@ hi: {'Change text in a PDF and fill PDF forms. Add ticks, dates and signatures.'
 "Each part will be under": "हर हिस्सा इससे छोटा होगा:",
 "about": "लगभग",
 "or more files": "या ज़्यादा फ़ाइलें",
-"This PDF has": "इस PDF में"
+"This PDF has": "इस PDF में",
+"How do you want to split?": "कैसे बाँटना है?",
+"Every N pages (e.g. 100 pages per file)": "हर N पेज पर (जैसे हर फ़ाइल में 100 पेज)",
+"Into N equal parts": "N बराबर हिस्सों में",
+"By maximum file size (MB)": "अधिकतम फ़ाइल साइज़ (MB) के हिसाब से",
+"Take out chosen pages into one PDF": "चुने हुए पेज निकालकर एक PDF",
+"Each page range as a separate PDF": "हर पेज रेंज अलग PDF",
+"Only these pages are kept": "सिर्फ़ ये पेज रखे जाएँगे",
+"e.g. 100": "जैसे 100",
+"Opening PDF…": "PDF खुल रही है…",
+"with": "जिसमें"
 }
 };

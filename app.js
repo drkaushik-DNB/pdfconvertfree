@@ -1155,10 +1155,12 @@ async function splitBySize(src, n, max, st, fname) {
   }
   return { groups, big };
 }
+const splitDocs = new WeakMap();   // File → opened pdf-lib document (opened once for the page count)
 async function runSplit(files, o, st) {
   const out = [];
   for (const f of files) {
-    const src = await openPdfLib(f), n = src.getPageCount();
+    st(T('Opening PDF…'));
+    const src = splitDocs.get(f) || await openPdfLib(f), n = src.getPageCount();
     if (o.mode === 'parts' || o.mode === 'pages' || o.mode === 'size') {
       let plan, big = [];
       if (o.mode === 'size') {
@@ -1170,7 +1172,7 @@ async function runSplit(files, o, st) {
         st(f.name + ': ' + T('file') + ' ' + (g + 1) + ' / ' + plan.length + '…', g / plan.length);
         let bytes = plan[g].bytes;
         if (!bytes) { const d = await PDFLib.PDFDocument.create(); (await d.copyPages(src, [...Array(k).keys()].map(i => a + i))).forEach(p => d.addPage(p)); bytes = await d.save(); }
-        out.push({ name: base(f.name) + '-part-' + (g + 1) + '-pages-' + pages + '.pdf', blob: pdfBlob(bytes), info: T('Pages') + ' ' + pages.replace('-', '–') });
+        out.push({ name: base(f.name) + '-part-' + (g + 1) + '-pages-' + pages + '.pdf', blob: pdfBlob(bytes), info: T('Pages') + ' ' + pages.replace('-', '–') + ' (' + k + ')' });
       }
       if (big.length) out.msg = T('Done!') + ' ' + out.length + ' ' + T(out.length > 1 ? 'files ready' : 'file ready') + '. ' + (big.length === 1 ? T('Page') + ' ' + big[0] + ' ' + T('is bigger than the size limit on its own, so it was saved as a separate file.') : big.length + ' ' + T('pages are bigger than the size limit on their own, so each was saved as a separate file.'));
       continue;
@@ -1183,7 +1185,7 @@ async function runSplit(files, o, st) {
       st(f.name + ': ' + T('file') + ' ' + (g + 1) + ' / ' + groups.length + '…', g / groups.length);
       const d = await PDFLib.PDFDocument.create();
       (await d.copyPages(src, groups[g].idx)).forEach(p => d.addPage(p));
-      out.push({ name: base(f.name) + '-pages-' + groups[g].label.replace(/,/g, '_') + '.pdf', blob: pdfBlob(await d.save()) });
+      out.push({ name: base(f.name) + '-pages-' + groups[g].label.replace(/,/g, '_') + '.pdf', blob: pdfBlob(await d.save()), info: groups[g].idx.length + ' ' + T(groups[g].idx.length > 1 ? 'pages' : 'page') });
     }
   }
   return out;
@@ -1195,7 +1197,7 @@ async function splitLoad() {
   const f = state.files[0]; if (!f) { box.innerHTML = ''; return; }
   if (!f.pages) {
     const my = ++splitToken; box.innerHTML = '<p class="hint2">' + esc(T('Checking…')) + '</p>';
-    try { await load('pdflib'); const d = await PDFLib.PDFDocument.load(await f.file.arrayBuffer(), { ignoreEncryption: true }); f.pages = d.getPageCount(); }
+    try { await load('pdflib'); const d = await PDFLib.PDFDocument.load(await f.file.arrayBuffer(), { ignoreEncryption: true }); f.pages = d.getPageCount(); splitDocs.set(f.file, d); }
     catch (e) { f.pages = 0; }
     if (my !== splitToken || state.files[0] !== f) return;
   }
@@ -1208,11 +1210,18 @@ function splitInfo() {
   let plan = '';
   try {
     if (o.mode === 'parts' || o.mode === 'pages') {
-      const g = splitPlan(o, n), ks = g.map(x => x.k), lo = Math.min(...ks), hi = Math.max(...ks);
-      plan = T('You will get') + ' ' + g.length + ' ' + T(g.length > 1 ? 'files' : 'file') + ', ' + (lo === hi ? lo : lo + '–' + hi) + ' ' + T(hi > 1 ? 'pages each' : 'page each') + '.';
+      const g = splitPlan(o, n), c = {};
+      g.forEach(x => c[x.k] = (c[x.k] || 0) + 1);
+      const parts = Object.keys(c).sort((a, b) => b - a).map(k => c[k] + ' × ' + k + ' ' + T(+k > 1 ? 'pages' : 'page'));
+      plan = T('You will get') + ' ' + g.length + ' ' + T(g.length > 1 ? 'files' : 'file') + ': ' + parts.join(', ') + '.';
     } else if (o.mode === 'size') {
       const mb = splitNum(o.mb, 'x');
       plan = T('Each part will be under') + ' ' + (mb < 1 ? Math.round(mb * 1024) + ' KB' : mb + ' MB') + ' (' + T('about') + ' ' + Math.max(1, Math.ceil(f.file.size / (mb * 1048576))) + ' ' + T('or more files') + ').';
+    } else if (o.mode === 'each') {
+      plan = T('You will get') + ' ' + n + ' ' + T(n > 1 ? 'files' : 'file') + ', 1 ' + T('page each') + '.';
+    } else if (o.range && o.range.trim()) {
+      if (o.mode === 'groups') { const g = rangeGroups(o.range, n); plan = T('You will get') + ' ' + g.length + ' ' + T(g.length > 1 ? 'files' : 'file') + '.'; }
+      else { const k = parsePages(o.range, n).length; plan = T('You will get') + ' 1 ' + T('file') + ' ' + T('with') + ' ' + k + ' ' + T(k > 1 ? 'pages' : 'page') + '.'; }
     }
   } catch (e) { plan = ''; }
   box.innerHTML = '<p class="hint2">📄 ' + esc(T('This PDF has') + ' ' + n + ' ' + T(n > 1 ? 'pages' : 'page') + ' · ' + fmtSize(f.file.size)) + (plan ? '<br><b>' + esc(plan) + '</b>' : '') + '</p>';
@@ -2306,10 +2315,10 @@ const TOOLS = [
     note: 'Smart mode shrinks only the pictures inside the PDF, so text stays sharp and selectable. If a target KB cannot be reached that way, pages are turned into images (text can then no longer be selected). Keep your original file.' },
   { id: 'merge-pdf', libs: ['pdflib'], cat: 'pdf', badge: 'MERGE', title: 'Merge PDFs', desc: 'Join several PDFs into one, in your order.', seo: 'Merge PDF Files', accept: PDF_ACCEPT, hint: 'Add 2 or more PDFs – use ↑ ↓ to reorder', multi: true, btn: 'Merge PDFs', run: runMerge },
   { id: 'split-pdf', libs: ['pdflib', 'jszip'], cat: 'pdf', badge: 'SPLIT', title: 'Split / extract pages', desc: 'Take out pages or split into separate files.', seo: 'Split PDF – Extract Pages', accept: PDF_ACCEPT, hint: 'PDF file', multi: false, btn: 'Split PDF',
-    opts: [{ k: 'mode', label: 'Mode', type: 'select', options: [['extract', 'Extract pages into one PDF'], ['groups', 'Each range as a separate PDF'], ['each', 'Every page as a separate PDF'], ['parts', 'Split into equal parts (choose how many)'], ['pages', 'Fixed number of pages in each file'], ['size', 'Maximum file size of each part']] },
-      { k: 'range', label: 'Pages', type: 'text', ph: 'e.g. 1-3, 5, 8-10', showFor: ['extract', 'groups'] },
+    opts: [{ k: 'mode', label: 'How do you want to split?', type: 'select', options: [['pages', 'Every N pages (e.g. 100 pages per file)'], ['parts', 'Into N equal parts'], ['size', 'By maximum file size (MB)'], ['extract', 'Take out chosen pages into one PDF'], ['groups', 'Each page range as a separate PDF'], ['each', 'Every page as a separate PDF']] },
+      { k: 'range', label: 'Pages', type: 'text', ph: 'e.g. 1-3, 5, 8-10', hint: 'Only these pages are kept', showFor: ['extract', 'groups'] },
       { k: 'parts', label: 'How many parts', type: 'num', ph: 'e.g. 4', hint: 'Pages are shared out as equally as possible', showFor: ['parts'] },
-      { k: 'per', label: 'Pages in each file', type: 'num', ph: 'e.g. 10', hint: 'The last file gets the pages left over', showFor: ['pages'] },
+      { k: 'per', label: 'Pages in each file', type: 'num', ph: 'e.g. 100', hint: 'The last file gets the pages left over', showFor: ['pages'] },
       { k: 'mb', label: 'Maximum size of each part (MB)', type: 'num', ph: 'e.g. 5', hint: 'Decimals work too, e.g. 0.5 = 500 KB', showFor: ['size'] }], run: runSplit, onFiles: splitLoad, onOpt: splitInfo },
   { id: 'organize-pdf', libs: ['pdflib', 'pdfjs'], cat: 'pdf', badge: 'ROTATE · DELETE · REORDER', title: 'Organize pages', desc: 'See all pages – rotate, delete and reorder them.', seo: 'Rotate, Delete and Reorder PDF Pages', accept: PDF_ACCEPT, hint: 'PDF file', multi: false, btn: 'Save changes', run: runOrganize, onFiles: organizeLoad },
   { id: 'page-numbers', libs: ['pdflib'], cat: 'pdf', badge: '1 2 3', title: 'Add page numbers', desc: 'Number the pages of a PDF.', seo: 'Add Page Numbers to PDF', accept: PDF_ACCEPT, hint: 'PDF files', multi: true, btn: 'Add numbers',
@@ -2551,15 +2560,24 @@ function showResults() {
 
 /* Modal used by Preview and the Scan corner editor */
 function openModal(title, bodyHtml, footHtml) {
+  // Back button / gesture closes the window instead of leaving the page: each open window gets a history entry
+  const old = $('#modal'), hadHist = !!(old && old._hist);
+  if (old) old._hist = false;
   closeModal();
   const m = document.createElement('div'); m.className = 'modal'; m.id = 'modal';
+  if (hadHist) m._hist = true; else { try { history.pushState({ pdfcModal: 1 }, ''); m._hist = true; } catch (e) {} }
   m.innerHTML = '<div class="mbox" role="dialog" aria-modal="true" aria-label="' + esc(title) + '"><div class="mhead"><b>' + esc(title) + '</b><button class="ib" id="mclose" aria-label="Close">✕</button></div><div class="mbody" id="mbody">' + bodyHtml + '</div>' + (footHtml ? '<div class="mfoot">' + footHtml + '</div>' : '') + '</div>';
   document.body.appendChild(m); document.body.classList.add('noscroll');
   $('#mclose').onclick = closeModal;
   m.onclick = e => { if (e.target === m) closeModal(); };
   return m;
 }
-function closeModal() { const m = $('#modal'); if (m) { if (m._onclose) m._onclose(); m.remove(); } document.body.classList.remove('noscroll'); }
+function closeModal() {
+  const m = $('#modal');
+  if (m) { if (m._onclose) m._onclose(); m.remove(); if (m._hist) { m._hist = false; try { history.back(); } catch (e) {} } }
+  document.body.classList.remove('noscroll');
+}
+window.addEventListener('popstate', () => { const m = $('#modal'); if (m && m._hist) { m._hist = false; closeModal(); } });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
 let pvToken = 0;
@@ -2580,17 +2598,27 @@ async function preview(r) {
     } else if (ext === 'pdf') {
       await load('pdfjs');
       const doc = await pdfjsLib.getDocument({ data: new Uint8Array(await r.blob.arrayBuffer()) }).promise;
-      if (my !== pvToken) return;
-      const N = doc.numPages, max = Math.min(N, 30);
-      body.innerHTML = '<p class="mute center">' + N + ' ' + esc(T('pages')) + (N > max ? ' · ' + esc(T('showing first')) + ' ' + max : '') + '</p>';
+      if (my !== pvToken) { closePdf(doc); return; }
+      // All pages listed; each one is drawn only when it scrolls into view (fast for big files)
+      const N = doc.numPages, max = Math.min(N, 3000);
+      const v1 = (await doc.getPage(1)).getViewport({ scale: 1 }), ar = (v1.width / v1.height).toFixed(4);
+      body.innerHTML = '<p class="mute center"><b>' + N + ' ' + esc(T(N > 1 ? 'pages' : 'page')) + '</b>' + (N > max ? ' · ' + esc(T('showing first')) + ' ' + max : '') + '</p>' +
+        Array.from({ length: max }, (_, i) => '<div class="pvslot" data-p="' + (i + 1) + '" style="aspect-ratio:' + ar + '"><span>' + (i + 1) + '</span></div>').join('');
       const width = Math.min(900, body.clientWidth - 24) * Math.min(2, window.devicePixelRatio || 1);
-      for (let i = 1; i <= max; i++) {
-        if (my !== pvToken) { closePdf(doc); return; }
-        const page = await doc.getPage(i); const v1 = page.getViewport({ scale: 1 });
-        const c = await renderPdfPage(doc, i, width / v1.width);
-        c.className = 'pvpage'; body.appendChild(c);
-      }
-      closePdf(doc);
+      let queue = Promise.resolve();
+      const io = new IntersectionObserver(es => es.forEach(e => {
+        if (!e.isIntersecting || e.target._done) return;
+        const slot = e.target; slot._done = true; io.unobserve(slot);
+        queue = queue.then(async () => {
+          if (my !== pvToken) return;
+          const p = +slot.dataset.p, pg = await doc.getPage(p), w1 = pg.getViewport({ scale: 1 }).width;
+          const c = await renderPdfPage(doc, p, width / w1);
+          if (my !== pvToken) return;
+          c.className = 'pvpage'; slot.replaceWith(c);
+        }).catch(() => {});
+      }), { root: body, rootMargin: '800px 0px' });
+      body.querySelectorAll('.pvslot').forEach(x => io.observe(x));
+      m._onclose = () => { pvToken++; io.disconnect(); queue.then(() => closePdf(doc)); };
     }
   } catch (e) { if (my === pvToken) body.innerHTML = '<p class="center">⚠️ ' + esc(T('Preview is not available for this file, but you can still save it.')) + '</p>'; }
 }
@@ -2967,7 +2995,7 @@ function route(langChange) {
     if (keep && state.results.length) showResults();
   } else { state.busy = false; renderHome(); if (langChange !== true) window.scrollTo(0, 0); }
 }
-window.addEventListener('hashchange', () => { closeModal(); route(false); });
+window.addEventListener('hashchange', () => { const m = $('#modal'); if (m) m._hist = false; closeModal(); route(false); });
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; if (!state.tool) renderHeader(null); });
 document.documentElement.lang = LANG;
 route(false);
