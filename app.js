@@ -1119,10 +1119,62 @@ async function runMerge(files, o, st) {
   return [{ name: 'merged.pdf', blob: pdfBlob(await out.save()), info: out.getPageCount() + ' pages' }];
 }
 
+/* Split: the user picks how many parts, pages per file, or a maximum size per file */
+const splitNum = (v, what) => { const x = parseFloat(String(v || '').replace(',', '.')); if (!(x > 0)) throw new Error(T(what)); return x; };
+function splitPlan(o, n) {
+  // returns [{a, k}] (start index, page count) for the count-based modes
+  if (o.mode === 'parts') {
+    const N = Math.floor(splitNum(o.parts, 'Enter how many parts you want, e.g. 4'));
+    if (N > n) throw new Error(T('This PDF has only') + ' ' + n + ' ' + T('pages, so it cannot be split into') + ' ' + N + ' ' + T('parts.'));
+    const b = Math.floor(n / N), r = n % N, g = []; let a = 0;
+    for (let i = 0; i < N; i++) { const k = b + (i < r ? 1 : 0); g.push({ a, k }); a += k; }
+    return g;
+  }
+  const P = Math.floor(splitNum(o.per, 'Enter how many pages each file should have, e.g. 10')), g = [];
+  for (let a = 0; a < n; a += P) g.push({ a, k: Math.min(P, n - a) });
+  return g;
+}
+async function splitBySize(src, n, max, st, fname) {
+  const make = async (a, k) => { const d = await PDFLib.PDFDocument.create(); (await d.copyPages(src, [...Array(k).keys()].map(i => a + i))).forEach(p => d.addPage(p)); return d.save(); };
+  const groups = [], big = []; let a = 0, guess = 1;
+  while (a < n) {
+    st(fname + ': ' + T('checking page') + ' ' + (a + 1) + ' / ' + n + '…', a / n);
+    // largest k pages from page a that still fit under max: grow by doubling, then binary search
+    let lo = 0, loBytes = null, hi = null, k = Math.min(guess, n - a);
+    for (;;) {
+      const b = await make(a, k);
+      if (b.length <= max) { lo = k; loBytes = b; if (a + k >= n) break; k = Math.min(k * 2, n - a); }
+      else { hi = k; break; }
+    }
+    while (hi != null && hi - lo > 1) {
+      const mid = (lo + hi) >> 1; st(fname + ': ' + T('checking page') + ' ' + (a + mid) + ' / ' + n + '…', a / n);
+      const b = await make(a, mid); if (b.length <= max) { lo = mid; loBytes = b; } else hi = mid;
+    }
+    if (!lo) { lo = 1; loBytes = await make(a, 1); big.push(a + 1); }   // one page alone is bigger than the limit
+    groups.push({ a, k: lo, bytes: loBytes }); a += lo; guess = lo;
+  }
+  return { groups, big };
+}
 async function runSplit(files, o, st) {
   const out = [];
   for (const f of files) {
     const src = await openPdfLib(f), n = src.getPageCount();
+    if (o.mode === 'parts' || o.mode === 'pages' || o.mode === 'size') {
+      let plan, big = [];
+      if (o.mode === 'size') {
+        const mb = splitNum(o.mb, 'Enter the maximum size of each part in MB, e.g. 5');
+        ({ groups: plan, big } = await splitBySize(src, n, mb * 1048576, st, f.name));
+      } else plan = splitPlan(o, n);
+      for (let g = 0; g < plan.length; g++) {
+        const { a, k } = plan[g], pages = k > 1 ? (a + 1) + '-' + (a + k) : String(a + 1);
+        st(f.name + ': ' + T('file') + ' ' + (g + 1) + ' / ' + plan.length + '…', g / plan.length);
+        let bytes = plan[g].bytes;
+        if (!bytes) { const d = await PDFLib.PDFDocument.create(); (await d.copyPages(src, [...Array(k).keys()].map(i => a + i))).forEach(p => d.addPage(p)); bytes = await d.save(); }
+        out.push({ name: base(f.name) + '-part-' + (g + 1) + '-pages-' + pages + '.pdf', blob: pdfBlob(bytes), info: T('Pages') + ' ' + pages.replace('-', '–') });
+      }
+      if (big.length) out.msg = T('Done!') + ' ' + out.length + ' ' + T(out.length > 1 ? 'files ready' : 'file ready') + '. ' + (big.length === 1 ? T('Page') + ' ' + big[0] + ' ' + T('is bigger than the size limit on its own, so it was saved as a separate file.') : big.length + ' ' + T('pages are bigger than the size limit on their own, so each was saved as a separate file.'));
+      continue;
+    }
     let groups;
     if (o.mode === 'each') groups = [...Array(n).keys()].map(i => ({ label: String(i + 1), idx: [i] }));
     else if (o.mode === 'groups') { if (!o.range.trim()) throw new Error('Enter page ranges, e.g. 1-3, 4-6'); groups = rangeGroups(o.range, n); }
@@ -1135,6 +1187,35 @@ async function runSplit(files, o, st) {
     }
   }
   return out;
+}
+// Shows the page count and size of the chosen PDF, and what the split will give
+let splitToken = 0;
+async function splitLoad() {
+  const box = $('#extra'); if (!box) return;
+  const f = state.files[0]; if (!f) { box.innerHTML = ''; return; }
+  if (!f.pages) {
+    const my = ++splitToken; box.innerHTML = '<p class="hint2">' + esc(T('Checking…')) + '</p>';
+    try { await load('pdflib'); const d = await PDFLib.PDFDocument.load(await f.file.arrayBuffer(), { ignoreEncryption: true }); f.pages = d.getPageCount(); }
+    catch (e) { f.pages = 0; }
+    if (my !== splitToken || state.files[0] !== f) return;
+  }
+  splitInfo();
+}
+function splitInfo() {
+  const box = $('#extra'), f = state.files[0]; if (!box || !f || !state.tool || state.tool.id !== 'split-pdf') return;
+  if (!f.pages) { box.innerHTML = ''; return; }
+  const n = f.pages, o = {}; document.querySelectorAll('[data-k]').forEach(el => o[el.dataset.k] = el.value);
+  let plan = '';
+  try {
+    if (o.mode === 'parts' || o.mode === 'pages') {
+      const g = splitPlan(o, n), ks = g.map(x => x.k), lo = Math.min(...ks), hi = Math.max(...ks);
+      plan = T('You will get') + ' ' + g.length + ' ' + T(g.length > 1 ? 'files' : 'file') + ', ' + (lo === hi ? lo : lo + '–' + hi) + ' ' + T(hi > 1 ? 'pages each' : 'page each') + '.';
+    } else if (o.mode === 'size') {
+      const mb = splitNum(o.mb, 'x');
+      plan = T('Each part will be under') + ' ' + (mb < 1 ? Math.round(mb * 1024) + ' KB' : mb + ' MB') + ' (' + T('about') + ' ' + Math.max(1, Math.ceil(f.file.size / (mb * 1048576))) + ' ' + T('or more files') + ').';
+    }
+  } catch (e) { plan = ''; }
+  box.innerHTML = '<p class="hint2">📄 ' + esc(T('This PDF has') + ' ' + n + ' ' + T(n > 1 ? 'pages' : 'page') + ' · ' + fmtSize(f.file.size)) + (plan ? '<br><b>' + esc(plan) + '</b>' : '') + '</p>';
 }
 
 async function runPageNumbers(files, o, st) {
@@ -2225,7 +2306,11 @@ const TOOLS = [
     note: 'Smart mode shrinks only the pictures inside the PDF, so text stays sharp and selectable. If a target KB cannot be reached that way, pages are turned into images (text can then no longer be selected). Keep your original file.' },
   { id: 'merge-pdf', libs: ['pdflib'], cat: 'pdf', badge: 'MERGE', title: 'Merge PDFs', desc: 'Join several PDFs into one, in your order.', seo: 'Merge PDF Files', accept: PDF_ACCEPT, hint: 'Add 2 or more PDFs – use ↑ ↓ to reorder', multi: true, btn: 'Merge PDFs', run: runMerge },
   { id: 'split-pdf', libs: ['pdflib', 'jszip'], cat: 'pdf', badge: 'SPLIT', title: 'Split / extract pages', desc: 'Take out pages or split into separate files.', seo: 'Split PDF – Extract Pages', accept: PDF_ACCEPT, hint: 'PDF file', multi: false, btn: 'Split PDF',
-    opts: [{ k: 'mode', label: 'Mode', type: 'select', options: [['extract', 'Extract pages into one PDF'], ['groups', 'Each range as a separate PDF'], ['each', 'Every page as a separate PDF']] }, { k: 'range', label: 'Pages', type: 'text', ph: 'e.g. 1-3, 5, 8-10', hint: 'Not needed for "every page"' }], run: runSplit },
+    opts: [{ k: 'mode', label: 'Mode', type: 'select', options: [['extract', 'Extract pages into one PDF'], ['groups', 'Each range as a separate PDF'], ['each', 'Every page as a separate PDF'], ['parts', 'Split into equal parts (choose how many)'], ['pages', 'Fixed number of pages in each file'], ['size', 'Maximum file size of each part']] },
+      { k: 'range', label: 'Pages', type: 'text', ph: 'e.g. 1-3, 5, 8-10', showFor: ['extract', 'groups'] },
+      { k: 'parts', label: 'How many parts', type: 'num', ph: 'e.g. 4', hint: 'Pages are shared out as equally as possible', showFor: ['parts'] },
+      { k: 'per', label: 'Pages in each file', type: 'num', ph: 'e.g. 10', hint: 'The last file gets the pages left over', showFor: ['pages'] },
+      { k: 'mb', label: 'Maximum size of each part (MB)', type: 'num', ph: 'e.g. 5', hint: 'Decimals work too, e.g. 0.5 = 500 KB', showFor: ['size'] }], run: runSplit, onFiles: splitLoad, onOpt: splitInfo },
   { id: 'organize-pdf', libs: ['pdflib', 'pdfjs'], cat: 'pdf', badge: 'ROTATE · DELETE · REORDER', title: 'Organize pages', desc: 'See all pages – rotate, delete and reorder them.', seo: 'Rotate, Delete and Reorder PDF Pages', accept: PDF_ACCEPT, hint: 'PDF file', multi: false, btn: 'Save changes', run: runOrganize, onFiles: organizeLoad },
   { id: 'page-numbers', libs: ['pdflib'], cat: 'pdf', badge: '1 2 3', title: 'Add page numbers', desc: 'Number the pages of a PDF.', seo: 'Add Page Numbers to PDF', accept: PDF_ACCEPT, hint: 'PDF files', multi: true, btn: 'Add numbers',
     opts: [{ k: 'pos', label: 'Position', type: 'select', options: [['bc', 'Bottom centre'], ['br', 'Bottom right'], ['bl', 'Bottom left'], ['tc', 'Top centre'], ['tr', 'Top right']] }, { k: 'fmt', label: 'Style', type: 'select', options: [['n', '1'], ['page', 'Page 1'], ['of', '1 / 10'], ['pageof', 'Page 1 of 10']] },
@@ -2294,7 +2379,7 @@ function optField(o) {
   else if (o.type === 'num') f = '<input id="' + id + '" type="text" data-k="' + o.k + '" placeholder="' + esc(T(o.ph || '')) + '" inputmode="numeric" autocomplete="off">';
   else f = '<input id="' + id + '" type="text" data-k="' + o.k + '" placeholder="' + esc(T(o.ph || '')) + '" autocomplete="off">';
   const lab = o.type === 'range' ? esc(T(o.label)) + ': <span data-out="' + o.k + '">' + o.val + (o.unit || '') + '</span>' : esc(T(o.label));
-  return '<div class="opt' + (o.hideIn && inClaude ? ' hide' : '') + '"><label for="' + id + '">' + lab + '</label>' + f + (o.hint ? '<div class="hint">' + esc(T(o.hint)) + '</div>' : '') + '</div>';
+  return '<div class="opt' + (o.hideIn && inClaude ? ' hide' : '') + '"' + (o.showFor ? ' data-show="' + o.showFor.join(' ') + '"' : '') + '><label for="' + id + '">' + lab + '</label>' + f + (o.hint ? '<div class="hint">' + esc(T(o.hint)) + '</div>' : '') + '</div>';
 }
 
 function renderTool(t, keep) {
@@ -2322,14 +2407,18 @@ function renderTool(t, keep) {
   drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
   drop.ondragleave = () => drop.classList.remove('over');
   drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); };
+  const syncShow = () => { const m = $('[data-k="mode"]'); document.querySelectorAll('.opt[data-show]').forEach(d => d.classList.toggle('hide', !m || !d.dataset.show.split(' ').includes(m.value))); };
   document.querySelectorAll('[data-k]').forEach(el => {
     if (prevOpts[el.dataset.k] !== undefined) el.value = prevOpts[el.dataset.k];
+    if (el.type === 'text' && t.id === 'split-pdf') el.addEventListener('input', () => t.onOpt(el.dataset.k, el));
     el.addEventListener(el.type === 'range' ? 'input' : 'change', () => {
+      syncShow();
       if (el.type === 'range') { const o = t.opts.find(x => x.k === el.dataset.k); $('[data-out="' + el.dataset.k + '"]').textContent = el.value + (o.unit || ''); }
       if (t.onOpt) t.onOpt(el.dataset.k, el);
       if (t.id === 'image-resize' && el.dataset.k !== 'preset') { const p = $('[data-k="preset"]'); if (p) p.value = 'custom'; }
     });
   });
+  syncShow();
   $('#go').onclick = run;
   renderFiles();
   if (keep && t.onFiles) t.onFiles(true);
